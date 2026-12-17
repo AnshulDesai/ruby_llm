@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require 'json'
-require 'open3'
+require 'securerandom'
 
 $stdout.sync = true
 Thread.new do
@@ -16,14 +16,20 @@ def send_frame(**fields)
   $stdout.write(JSON.generate(fields.merge(jsonrpc: '2.0')), "\n")
 end
 
+def mcp(server, method, **params)
+  envelope = { serverId: server.fetch('serverId'), requestId: SecureRandom.uuid, method: method, params: params }
+  send_frame(id: 74, method: 'mcp/message', params: envelope)
+  JSON.parse($stdin.readline).fetch('result')
+end
+
 def invoke_tool(server)
-  Open3.popen2(server.fetch('command'), *server.fetch('args')) do |input, output, _child|
-    input.puts JSON.generate(jsonrpc: '2.0', id: 1, method: 'tools/list')
-    tool = JSON.parse(output.readline).dig('result', 'tools').first
-    input.puts JSON.generate(jsonrpc: '2.0', id: 2, method: 'tools/call',
-                             params: { name: tool.fetch('name'), arguments: { city: 'Paris' } })
-    output.read
-  end
+  abort unless server.fetch('type') == 'acp' && server.fetch('name') == 'rubyllm'
+  abort unless mcp(server, 'server/discover').dig('result', 'supportedVersions') == ['2026-07-28']
+  abort unless mcp(server, 'ping') == { 'result' => {} }
+  abort unless mcp(server, 'other').dig('error', 'code') == -32_601
+
+  tool = mcp(server, 'tools/list').dig('result', 'tools').first
+  mcp(server, 'tools/call', name: tool.fetch('name'), arguments: { city: 'Paris' })
 end
 
 $stdin.each_line do |line|
@@ -34,7 +40,9 @@ $stdin.each_line do |line|
   when 'initialize'
     abort unless params['protocolVersion'] == 1 && params['clientCapabilities'].empty?
 
-    send_frame(id: id, result: { protocolVersion: ARGV.first == 'wrong-version' ? 2 : 1 })
+    caps = { mcpCapabilities: { acp: ARGV.first != 'no-tools' } }
+    version = ARGV.first == 'wrong-version' ? 2 : 1
+    send_frame(id: id, result: { protocolVersion: version, agentCapabilities: caps })
   when 'session/new'
     abort unless Process.getpgrp == Process.pid && !ENV.key?('USER')
     session = '' if ARGV.first == 'missing-session'
@@ -78,8 +86,12 @@ $stdin.each_line do |line|
     when 'auth'
       send_frame(id: id, error: { code: -32_000, message: 'private error' })
       next
-    when 'permission'
-      send_frame(id: 99, method: 'session/request_permission', params: {})
+    when 'permission', 'claude', 'foreign'
+      name = 'mcp__rubyllm__city_lookup'
+      meta = { toolName: name, mcpServer: { name: 'rubyllm', source: 'dynamic' } }
+      call = { name: name, rawInput: { city: 'Paris' }, _meta: { claudeCode: meta } }
+      key = text == 'foreign' ? 'other' : session
+      send_frame(id: 99, method: 'session/request_permission', params: { sessionId: key, toolCall: call })
       abort unless JSON.parse($stdin.readline).dig('result', 'outcome', 'outcome') == 'cancelled'
     when 'lookup'
       invoke_tool(server)

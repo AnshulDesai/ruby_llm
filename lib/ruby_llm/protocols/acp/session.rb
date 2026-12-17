@@ -25,10 +25,8 @@ module RubyLLM
 
         def run(payload, &block)
           Dir.mktmpdir('acp-') do |dir|
-            @bridge = Bridge.new(dir, payload.fetch(:tools))
+            @tools = Tools.new(payload.fetch(:tools))
             launch(dir) { exchange(dir, payload, &block) }
-          ensure
-            @bridge&.close
           end
         end
 
@@ -63,7 +61,7 @@ module RubyLLM
           hello = request('initialize', protocolVersion: 1, clientCapabilities: {})
           raise Error, 'Unsupported ACP version' unless hello['protocolVersion'] == 1
 
-          session = request('session/new', cwd: dir, mcpServers: @bridge.servers)
+          session = request('session/new', cwd: dir, mcpServers: @tools.servers(hello))
           @session = session['sessionId']
           raise Error, 'Missing ACP session' unless @session.is_a?(String) && !@session.empty?
 
@@ -109,12 +107,6 @@ module RubyLLM
         end
 
         def read_frame
-          if @bridge.pending?(@output)
-            raise Error, 'Unexpected ACP tool request' unless @prompting
-
-            throw :tool_call, @bridge.call
-          end
-
           line = @output.readline(@budget + 1)
           @budget -= line.bytesize
           raise Error, 'ACP response too large' if @budget.negative?
@@ -127,8 +119,12 @@ module RubyLLM
           raise Error, 'Invalid ACP frame', cause: nil
         end
 
-        def refuse(frame)
-          if frame['method'] == 'session/request_permission'
+        def respond(frame)
+          case frame['method']
+          when 'mcp/message'
+            write(id: frame['id'], **@tools.reply(frame['params'], session: @session, prompting: @prompting))
+          when 'session/request_permission'
+            @tools.capture(frame['params']) if @prompting && frame.dig('params', 'sessionId') == @session
             write(id: frame['id'], result: { outcome: { outcome: 'cancelled' } })
           else
             write(id: frame['id'], error: { code: -32_601, message: 'Method not supported' })
@@ -136,7 +132,7 @@ module RubyLLM
         end
 
         def handle_request(frame)
-          return refuse(frame) if frame.key?('id')
+          return respond(frame) if frame.key?('id')
           return unless frame['method'] == 'session/update' && block_given?
           return unless frame.dig('params', 'sessionId') == @session
 

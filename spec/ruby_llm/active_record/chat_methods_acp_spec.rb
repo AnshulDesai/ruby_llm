@@ -10,6 +10,24 @@ RSpec.describe RubyLLM::ActiveRecord::ChatMethods do
     RubyLLM.context { |config| config.public_send("#{agent}_home=", Etc.getpwuid.dir) }
   end
 
+  it 'resumes a token-backed Copilot chat with an authorization supplied by the next job' do
+    context = RubyLLM.context { |config| config.copilot_token = 'first-grant' }
+    chat = Chat.create!(provider: :copilot, model: 'plan-model', context: context)
+    allow(chat.to_llm.provider).to receive(:run_step).and_return({ 'text' => 'First answer' })
+    chat.ask('One')
+    expect(chat.attributes.to_json).not_to include('first-grant')
+
+    fresh = RubyLLM.context { |config| config.copilot_token = 'new-grant' }
+    saved = Chat.find(chat.id).with_context(fresh)
+    expect(saved.to_llm.provider.config.copilot_token).to eq('new-grant')
+    allow(saved.to_llm.provider).to receive(:run_step) do |payload|
+      expect(JSON.parse(payload[:transcript]).pluck('content')).to eq(['One', 'First answer', 'Two'])
+      { 'text' => 'Second answer' }
+    end
+    saved.ask('Two')
+    expect(saved.reload.messages.order(:id).last.content).to eq('Second answer')
+  end
+
   %i[antigravity claude_code codex copilot].each do |agent|
     it "restores #{agent} and its transcript in a new job, without persisting runtime credentials" do
       model_id = model_for({ antigravity: :gemini, claude_code: :anthropic }.fetch(agent, :openai))

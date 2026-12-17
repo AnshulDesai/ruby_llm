@@ -58,6 +58,14 @@ RSpec.describe RubyLLM::Protocols::ACP do
       end
     end
 
+    it 'returns a dynamic Claude tool to Chat without authorizing the agent' do
+      expect(chat.with_tools(tool).ask('claude').content).to include('Found Paris')
+    end
+
+    it 'denies a permission request from another session' do
+      expect(chat.with_tools(tool).ask('foreign').content).to end_with('foreign')
+    end
+
     it 'refuses a request for permission' do
       expect(chat.ask('permission').content).to end_with('permission')
     end
@@ -151,31 +159,40 @@ RSpec.describe RubyLLM::Protocols::ACP do
     expect(Open3).not_to have_received(:popen2)
   end
 
-  it 'rejects SDK execution when only a local Copilot profile is configured' do
+  it 'rejects token-based execution when only a local Copilot profile is configured' do
     context.config.copilot_home = Etc.getpwuid.dir
     provider = context.chat(provider: :copilot, model: 'default').provider
     expect { provider.run_step({}) }.to raise_error(RubyLLM::ConfigurationError, /token/)
   end
 
-  it 'starts no MCP server when no tools are bound' do
-    Dir.mktmpdir do |dir|
-      bridge = described_class::Bridge.new(dir, [])
-      expect(bridge.servers).to be_empty
-    ensure
-      bridge&.close
+  it 'ignores permission requests for built-in or unrelated tools' do
+    tools = described_class::Tools.new([{ name: 'lookup' }])
+    name = 'mcp__rubyllm__lookup'
+    meta = { 'toolName' => name, 'mcpServer' => { 'name' => 'rubyllm', 'source' => 'dynamic' } }
+    [nil, meta.except('mcpServer'), meta.merge('toolName' => 'other')].each do |info|
+      tools.capture('toolCall' => { 'name' => name, '_meta' => { 'claudeCode' => info } })
     end
+    expect(tools.capture({})).to be_nil
   end
 
-  it 'rejects unknown tools and non-object arguments from the MCP server' do
-    Dir.mktmpdir do |dir|
-      bridge = described_class::Bridge.new(dir, [{ name: 'lookup' }])
-      path = bridge.servers.first.fetch(:args).last
-      [{ name: 'other' }, { name: 'lookup', arguments: [] }].each do |request|
-        UNIXSocket.open(path) { |socket| socket.puts(JSON.generate(request)) }
-        expect { bridge.call }.to raise_error(RubyLLM::Error, /Invalid ACP tool request/)
-      end
-    ensure
-      bridge&.close
+  it 'requires advertised support before exposing tools' do
+    tools = described_class::Tools.new([{ name: 'lookup' }])
+    expect(described_class::Tools.new([]).servers({})).to be_empty
+    expect { tools.servers({}) }.to raise_error(RubyLLM::ConfigurationError, /Ruby tools/)
+  end
+
+  it 'rejects invalid routing and unregistered tool requests' do
+    tools = described_class::Tools.new([{ name: 'lookup' }])
+    server = tools.servers('agentCapabilities' => { 'mcpCapabilities' => { 'acp' => true } }).first
+    request = { 'method' => 'tools/call', 'requestId' => 'r', 'serverId' => server.fetch(:serverId),
+                'sessionId' => 's' }
+    [nil, request.merge('serverId' => 'x'), request.merge('sessionId' => 'x'),
+     request.except('requestId')].each do |bad|
+      expect(tools.reply(bad, session: 's', prompting: true).dig(:error, :code)).to eq(-32_602)
+    end
+    [nil, { 'name' => 'other' }, { 'name' => 'lookup', 'arguments' => [] }].each do |params|
+      expect { tools.reply(request.merge('params' => params), session: 's', prompting: true) }
+        .to raise_error(RubyLLM::Error, /Invalid ACP tool request/)
     end
   end
 
