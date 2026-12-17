@@ -5,7 +5,12 @@ require 'etc'
 
 RSpec.describe RubyLLM::Protocols::ACP do
   let(:command) { [RbConfig.ruby, File.expand_path('../../fixtures/acp/agent.rb', __dir__)] }
-  let(:context) { RubyLLM.context { |config| config.antigravity_home = Etc.getpwuid.dir } }
+  let(:context) do
+    RubyLLM.context do |config|
+      config.antigravity_home = Etc.getpwuid.dir
+      config.request_timeout = 4
+    end
+  end
   let(:chat) { context.chat(provider: :antigravity, model: model_for(:gemini)) }
 
   {
@@ -28,7 +33,7 @@ RSpec.describe RubyLLM::Protocols::ACP do
   end
 
   it 'does not let a home directory pretend to be a different OS user' do
-    ctx = RubyLLM.context { |config| config.codex_home = '/tmp/other-user' }
+    ctx = RubyLLM.context { |config| config.codex_home = Dir.tmpdir }
     expect { ctx.chat(provider: :codex, model: 'default').ask('Hello') }.to raise_error(RubyLLM::ConfigurationError)
   end
 
@@ -40,6 +45,17 @@ RSpec.describe RubyLLM::Protocols::ACP do
 
   context 'with a running agent' do
     before { allow(chat.provider).to receive(:acp_command).and_return(command) }
+
+    let(:tool) do
+      Class.new(RubyLLM::Tool) do
+        def self.name = 'CityLookup'
+
+        description 'Look up a city'
+        parameter :city, description: 'City name'
+
+        def execute(city:) = "Found #{city}"
+      end
+    end
 
     it 'refuses a request for permission' do
       expect(chat.ask('permission').content).to end_with('permission')
@@ -54,15 +70,12 @@ RSpec.describe RubyLLM::Protocols::ACP do
       expect { chat.ask('timeout') }.to raise_error(RubyLLM::ConnectionError)
     end
 
+    it 'rejects a tool call during initialization' do
+      allow(chat.provider).to receive(:acp_command).and_return(command + ['early'])
+      expect { chat.with_tools(tool).ask('Hello') }.to raise_error(RubyLLM::Error, /Unexpected ACP tool request/)
+    end
+
     it 'returns a call for RubyLLM to execute and includes the result on the next step' do
-      tool = Class.new(RubyLLM::Tool) do
-        def self.name = 'CityLookup'
-
-        description 'Look up a city'
-        parameter :city, description: 'City name'
-
-        def execute(city:) = "Found #{city}"
-      end
       expect(chat.with_tools(tool).ask('lookup').content).to include('Found Paris')
       expect(chat.messages.map(&:role)).to eq(%i[user assistant tool assistant])
     end
@@ -79,6 +92,89 @@ RSpec.describe RubyLLM::Protocols::ACP do
       end
       chat.with_tools(tool).ask('lookup')
       expect(chat.pending_questions.sole).to be_approval
+    end
+  end
+
+  it 'reports a missing agent without including the prompt' do
+    allow(chat.provider).to receive(:acp_command).and_return(['/no/such/agent', 'acp'])
+    expect { chat.ask('private') }.to raise_error(RubyLLM::ConfigurationError, /Install .+agent/)
+  end
+
+  it 'rejects HTTP options and generation settings before launching the agent' do
+    allow(Open3).to receive(:popen2)
+    expect { chat.with_temperature(0.5).ask('Hello') }.to raise_error(ArgumentError, /temperature/)
+    expect { context.chat(provider: :antigravity, model: 'default').with_headers('X' => 'a').ask('Hello') }
+      .to raise_error(ArgumentError, /headers/)
+    expect { context.chat(provider: :antigravity, model: 'default').with_provider_options(foo: 'a').ask('Hello') }
+      .to raise_error(ArgumentError, /parameters/)
+    expect(Open3).not_to have_received(:popen2)
+  end
+
+  {
+    'both' => /rejected/,
+    'bad-version' => /Invalid ACP frame/,
+    'wrong-version' => /version/,
+    'missing-session' => /session/,
+    'malformed' => /Invalid ACP frame/,
+    'invalid-text' => /Invalid ACP text/,
+    'wrong-id' => /response id/,
+    'refusal' => /rejected/,
+    'empty' => /no text/,
+    'cancelled' => /did not finish/,
+    'disconnect' => /disconnected/
+  }.each do |scenario, reason|
+    it "handles #{scenario} without saving a partial answer" do
+      allow(chat.provider).to receive(:acp_command).and_return(command + [scenario])
+      expect { chat.ask('Hello') }.to raise_error(RubyLLM::Error, reason)
+      expect(chat.messages.map(&:role)).not_to include(:assistant)
+    end
+  end
+
+  it 'ignores unrelated events, denies editor requests and retains the default model' do
+    conversation = context.chat(provider: :antigravity, model: 'default')
+    allow(conversation.provider).to receive(:acp_command).and_return(command)
+    expect(conversation.provider.api_base).to be_nil
+    expect(conversation.ask('events').content).to eq('default 1 events')
+  end
+
+  it 'bounds the total bytes across frames' do
+    stub_const('RubyLLM::Protocols::ACP::Session::LIMIT', 320)
+    allow(chat.provider).to receive(:acp_command).and_return(command)
+    expect { chat.ask('hello') }.to raise_error(RubyLLM::Error, /too large/)
+  end
+
+  it 'rejects attachments and forced tool choices' do
+    allow(Open3).to receive(:popen2)
+    expect { chat.ask('read', with: command.last) }.to raise_error(ArgumentError, /text only/)
+    expect { chat.with_tool_options(choice: :required).ask('use a tool') }.to raise_error(ArgumentError, /tool_choice/)
+    expect(Open3).not_to have_received(:popen2)
+  end
+
+  it 'rejects SDK execution when only a local Copilot profile is configured' do
+    context.config.copilot_home = Etc.getpwuid.dir
+    provider = context.chat(provider: :copilot, model: 'default').provider
+    expect { provider.run_step({}) }.to raise_error(RubyLLM::ConfigurationError, /token/)
+  end
+
+  it 'starts no MCP server when no tools are bound' do
+    Dir.mktmpdir do |dir|
+      bridge = described_class::Bridge.new(dir, [])
+      expect(bridge.servers).to be_empty
+    ensure
+      bridge&.close
+    end
+  end
+
+  it 'rejects unknown tools and non-object arguments from the MCP server' do
+    Dir.mktmpdir do |dir|
+      bridge = described_class::Bridge.new(dir, [{ name: 'lookup' }])
+      path = bridge.servers.first.fetch(:args).last
+      [{ name: 'other' }, { name: 'lookup', arguments: [] }].each do |request|
+        UNIXSocket.open(path) { |socket| socket.puts(JSON.generate(request)) }
+        expect { bridge.call }.to raise_error(RubyLLM::Error, /Invalid ACP tool request/)
+      end
+    ensure
+      bridge&.close
     end
   end
 end

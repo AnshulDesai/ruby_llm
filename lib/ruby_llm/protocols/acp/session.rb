@@ -55,7 +55,7 @@ module RubyLLM
         def stop(child)
           Process.kill('KILL', -child.pid) if child.alive?
         rescue Errno::ESRCH
-          nil
+          # The child exited between the liveness check and the signal.
         end
 
         def exchange(dir, payload, &block)
