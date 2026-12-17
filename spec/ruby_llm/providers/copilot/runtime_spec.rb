@@ -81,9 +81,33 @@ RSpec.describe RubyLLM::Providers::Copilot::Runtime do
     expect(Process).to have_received(:kill).with('KILL', -123)
   end
 
+  it 'ignores unrelated notifications and informational events while waiting for the answer' do
+    session(frame(method: 'account.authChanged'), event('assistant.turn_start'),
+            event('assistant.message', content: 'Ready'), event('session.idle'))
+    expect(runtime.call(payload)).to eq('text' => 'Ready')
+  end
+
+  it 'rejects a header too long to read within the frame limit' do
+    respond("Content-Length: #{'0' * 128}1\r\n\r\n{")
+    expect { runtime.call(payload) }.to raise_error(RubyLLM::Error, /frame size/)
+  end
+
+  it 'rejects truncated bodies even when the remaining bytes form complete JSON' do
+    body = JSON.generate(jsonrpc: '2.0', id: 1, result: { protocolVersion: 4 })
+    ['', body].each do |partial|
+      respond("Content-Length: #{body.bytesize + 1}\r\n\r\n#{partial}")
+      expect { runtime.call(payload) }.to raise_error(RubyLLM::Error, 'Invalid Copilot frame')
+    end
+  end
+
   it 'returns only a registered tool to the approval loop' do
     session(event('external_tool.requested', toolName: 'ruby_llm_0', arguments: { city: 'Paris' }))
     expect(runtime.call(payload)).to eq('call' => 'weather', 'arguments' => { 'city' => 'Paris' })
+  end
+
+  it 'accepts a tool request with no arguments' do
+    session(event('external_tool.requested', toolName: 'ruby_llm_0'))
+    expect(runtime.call(payload)).to eq('call' => 'weather', 'arguments' => {})
   end
 
   %w[external_tool.requested permission.requested user_input.requested session.error].each do |type|
@@ -115,18 +139,23 @@ RSpec.describe RubyLLM::Providers::Copilot::Runtime do
 
   it 'accepts a complete response exactly at the byte limit' do
     response_size = session(event('assistant.message', content: 'OK'), event('session.idle'))
-    stub_const('RubyLLM::Providers::Copilot::Runtime::MAX_BYTES', response_size)
+    stub_const('RubyLLM::Protocols::Copilot::Exchange::MAX_BYTES', response_size)
     expect(runtime.call(payload)).to eq('text' => 'OK')
   end
 
   it 'counts headers and bodies across the whole stream' do
     response_size = session(event('assistant.message', content: 'OK'), event('session.idle'))
-    stub_const('RubyLLM::Providers::Copilot::Runtime::MAX_BYTES', response_size - 1)
-    expect { runtime.call(payload) }.to raise_error(RubyLLM::Error, /frame size/)
+    stub_const('RubyLLM::Protocols::Copilot::Exchange::MAX_BYTES', response_size - 1)
+    expect { runtime.call(payload) }.to raise_error(RubyLLM::Error, /4 MiB response limit/)
   end
 
-  it 'rejects overlong frames and invalid sizes' do
-    ["Content-Length: 99999999\r\n\r\n", "invalid\r\n\r\n"].each do |header|
+  it 'rejects an oversized frame before reading its body' do
+    respond("Content-Length: 4194305\r\n\r\n")
+    expect { runtime.call(payload) }.to raise_error(RubyLLM::Error, /4 MiB response limit/)
+  end
+
+  it 'rejects invalid frame sizes' do
+    ["Content-Length: 0\r\n\r\n", "invalid\r\n\r\n"].each do |header|
       respond(header)
       expect { described_class.new(config).call(payload) }.to raise_error(RubyLLM::Error, /frame size/)
     end
