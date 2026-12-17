@@ -21,6 +21,7 @@ RSpec.describe RubyLLM::Protocols::ACP do
       model_id = model_for({ antigravity: :gemini, claude_code: :anthropic }.fetch(agent, :openai))
       ctx = RubyLLM.context { |config| config.public_send("#{agent}_home=", Etc.getpwuid.dir) }
       conversation = ctx.chat(provider: agent, model: model_id)
+      expect(conversation.provider.list_models).to eq([])
       expect(conversation.provider.acp_command).to eq(argv)
       allow(conversation.provider).to receive(:acp_command).and_return(command)
       chunks = []
@@ -176,5 +177,12 @@ RSpec.describe RubyLLM::Protocols::ACP do
     ensure
       bridge&.close
     end
+  end
+
+  it 'stops the dedicated process group even when the agent has already exited' do
+    child = instance_double(Process::Waiter, pid: 123_456, alive?: false)
+    allow(Process).to receive(:kill).and_raise(Errno::ESRCH)
+    described_class::Session.new(chat.provider).send(:stop, child)
+    expect(Process).to have_received(:kill).with('KILL', -123_456)
   end
 end

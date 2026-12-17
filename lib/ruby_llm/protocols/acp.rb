@@ -5,6 +5,11 @@ module RubyLLM
     # Agent Client Protocol v1. A fresh process and session per step keep
     # RubyLLM's transcript authoritative, including after an Active Record reload.
     class ACP < Protocol # :nodoc: all
+      # Model IDs belong to the signed-in user and stay out of the shared registry.
+      def list_models
+        []
+      end
+
       def render_payload(messages, tools:, model:, tool_prefs:, **options)
         options.delete(:stream)
         unsupported = options.select { |_, value| value }.keys

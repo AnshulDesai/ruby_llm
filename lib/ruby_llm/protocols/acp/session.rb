@@ -53,9 +53,10 @@ module RubyLLM
         end
 
         def stop(child)
-          Process.kill('KILL', -child.pid) if child.alive?
+          # The agent may already have exited while its MCP helpers still hold the group.
+          Process.kill('KILL', -child.pid)
         rescue Errno::ESRCH
-          # The child exited between the liveness check and the signal.
+          # The entire group has exited.
         end
 
         def exchange(dir, payload, &block)
